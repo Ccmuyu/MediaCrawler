@@ -322,7 +322,17 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.error(f"[DouYinCrawler.get_creators_and_videos] Failed to parse creator URL: {e}")
                 continue
 
-            creator_info: Dict = await self.dy_client.get_user_info(user_id)
+            # 换人后先打开该主页，等签名脚本就绪，再从第一页拉资料和作品。
+            await self.dy_client.open_creator_homepage(user_id)
+
+            creator_info: Optional[Dict] = None
+            try:
+                creator_info = await self.dy_client.get_user_info(user_id)
+            except DataFetchError as exc:
+                utils.logger.error(
+                    "[DouYinCrawler.get_creators_and_videos] 创作者资料失败，继续拉取作品: %s",
+                    exc,
+                )
             if creator_info:
                 await douyin_store.save_creator(user_id, creator=creator_info)
                 await self._ensure_creator_avatar(user_id, douyin_media.extract_avatar_urls(creator_info))
@@ -383,6 +393,25 @@ class DouYinCrawler(AbstractCrawler):
             self._downloaded_posts,
         )
 
+    async def _page_user_agent(self) -> str:
+        """读取当前页面的 UA。首页跳转会拆掉执行上下文，等稳定后重试。"""
+        last_error: Optional[Exception] = None
+        for _ in range(3):
+            try:
+                await self.context_page.wait_for_load_state("domcontentloaded")
+                return await self.context_page.evaluate("() => navigator.userAgent")
+            except Exception as exc:
+                last_error = exc
+                if "destroyed" not in str(exc).lower() and "navigation" not in str(exc).lower():
+                    break
+                await asyncio.sleep(0.6)
+        utils.logger.warning("[DouYinCrawler] 读取 User-Agent 失败，使用默认值: %s", last_error)
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+
     async def create_douyin_client(self, httpx_proxy: Optional[str]) -> DouYinClient:
         """Create douyin client"""
         cookie_str, cookie_dict = await utils.convert_browser_context_cookies(
@@ -392,7 +421,7 @@ class DouYinCrawler(AbstractCrawler):
         douyin_client = DouYinClient(
             proxy=httpx_proxy,
             headers={
-                "User-Agent": await self.context_page.evaluate("() => navigator.userAgent"),
+                "User-Agent": await self._page_user_agent(),
                 "Cookie": cookie_str,
                 "Host": "www.douyin.com",
                 "Origin": "https://www.douyin.com/",

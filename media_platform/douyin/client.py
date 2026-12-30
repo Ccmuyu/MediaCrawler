@@ -38,10 +38,79 @@ if TYPE_CHECKING:
 from .exception import *
 from .field import *
 from .help import *
+from .web_sign import encode_query, sign_query
 
 # 抖音边缘网关 ArgusSecurityPlugin 要求的请求头。网关目前不校验取值，
 # 传固定字符串即可；将来若开始真校验，会重新出现 "Signature Not Found"。
 DOUYIN_ARGUS_HEADER_VALUE = "1"
+
+# 从当前页面读取浏览器环境和会话字段。列表请求的公共参数要和真实页面一致。
+_PAGE_ENV_JS = """() => {
+  const ua = navigator.userAgent || "";
+  const chrome = ua.match(/Chrome\\/([\\d.]+)/);
+  let osName = "Windows";
+  let osVersion = "10";
+  if (/Mac OS X/.test(ua)) {
+    osName = "Mac OS";
+    const matched = ua.match(/Mac OS X (\\d+)[._](\\d+)(?:[._](\\d+))?/);
+    osVersion = matched ? [matched[1], matched[2], matched[3] || "0"].join(".") : "10.15.7";
+  }
+  const findWebId = () => {
+    try {
+      const tea = JSON.parse(localStorage.getItem("__tea_cache_tokens_6383") || "{}");
+      const teaId = String(tea.web_id || tea.user_unique_id || "");
+      if (/^\\d{15,}$/.test(teaId)) return teaId;
+    } catch (e) {}
+    try {
+      for (const key of ["webid", "web_id", "user_unique_id"]) {
+        const value = localStorage.getItem(key) || "";
+        if (/^\\d{15,}$/.test(value)) return value;
+      }
+    } catch (e) {}
+    return "";
+  };
+  let msToken = "";
+  try { msToken = localStorage.getItem("xmst") || ""; } catch (e) {}
+  return {
+    language: navigator.language || "zh-CN",
+    platform: navigator.platform || "Win32",
+    hardwareConcurrency: navigator.hardwareConcurrency || 8,
+    deviceMemory: navigator.deviceMemory || 8,
+    cookieEnabled: navigator.cookieEnabled !== false,
+    onLine: navigator.onLine !== false,
+    screenWidth: (window.screen && screen.width) || 1920,
+    screenHeight: (window.screen && screen.height) || 1080,
+    browserVersion: chrome ? chrome[1] : "",
+    osName,
+    osVersion,
+    msToken,
+    webid: findWebId(),
+  };
+}"""
+
+# 页面脚本会挂钩 fetch 并补 a_bogus / timestamp / 网页签名。这里只拿回状态和正文。
+# verifyFp / fp 必须留给页面脚本补，预先写进 query 会被网关判 Sign Invalid。
+_PAGE_FETCH_JS = """async ({ url, uifid }) => {
+  try {
+    const headers = { "Accept": "application/json, text/plain, */*" };
+    if (uifid) headers["uifid"] = uifid;
+    const resp = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      headers,
+    });
+    return { status: resp.status, text: await resp.text() };
+  } catch (err) {
+    return { status: 0, text: "", error: String((err && err.message) || err) };
+  }
+}"""
+
+_PAGE_READY_JS = """() => ({
+  host: location.host || "",
+  ready: document.readyState === "interactive" || document.readyState === "complete",
+  hasFetch: typeof window.fetch === "function",
+  hasBdms: Boolean(window.bdms),
+})"""
 
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
@@ -78,8 +147,241 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         ]
         self.playwright_page = playwright_page
         self.cookie_dict = cookie_dict
+        self._page_env: Optional[Dict] = None
+        self._webid = ""
+        self._opened_creator_id = ""
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
+
+    def _uifid(self) -> str:
+        return self.cookie_dict.get("UIFID") or self.cookie_dict.get("UIFID_TEMP", "")
+
+    def _verify_fp(self) -> str:
+        return self.cookie_dict.get("s_v_web_id", "")
+
+    def _is_navigation_error(self, exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "destroyed" in text or "navigation" in text or "target closed" in text
+
+    def _request_path(self, url: Any) -> str:
+        try:
+            parsed = urllib.parse.urlparse(str(url))
+            return parsed.path or str(url).split("?", 1)[0]
+        except Exception:
+            return "<url>"
+
+    async def _evaluate_with_retry(self, expression: str, arg: Any = None, retries: int = 4) -> Any:
+        """页面跳转会拆掉执行上下文，等文档稳定后重试。"""
+        last_error: Optional[Exception] = None
+        for attempt in range(retries):
+            try:
+                if arg is None:
+                    return await self.playwright_page.evaluate(expression)
+                return await self.playwright_page.evaluate(expression, arg)
+            except Exception as exc:
+                last_error = exc
+                if not self._is_navigation_error(exc) or attempt == retries - 1:
+                    raise
+                utils.logger.warning("[DouYinClient] 页面导航导致执行上下文失效，等待后重试")
+                try:
+                    await self.playwright_page.wait_for_load_state("domcontentloaded")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.6)
+        raise last_error
+
+    async def _read_page_env(self) -> Dict:
+        if self._page_env is not None:
+            return self._page_env
+        env: Dict = {}
+        if self.playwright_page is not None:
+            try:
+                env = await self._evaluate_with_retry(_PAGE_ENV_JS) or {}
+            except Exception as exc:
+                utils.logger.warning("[DouYinClient] 读取页面环境失败，改用请求头回退: %s", exc)
+                env = {}
+        if not isinstance(env, dict):
+            env = {}
+        self._page_env = env
+        return env
+
+    def _browser_version(self, env: Dict, user_agent: str) -> str:
+        version = str(env.get("browserVersion") or "")
+        if version:
+            return version
+        marker = "Chrome/"
+        if marker in user_agent:
+            return user_agent.split(marker, 1)[1].split(" ", 1)[0]
+        return "131.0.0.0"
+
+    async def _common_params(self, headers: Dict) -> Dict:
+        env = await self._read_page_env()
+        user_agent = headers.get("User-Agent", "")
+        browser_version = self._browser_version(env, user_agent)
+        if not self._webid:
+            self._webid = str(env.get("webid") or "") or get_web_id()
+        platform = str(env.get("platform") or "")
+        if not platform:
+            platform = "Win32" if "Windows" in user_agent else "MacIntel"
+        os_name = str(env.get("osName") or ("Windows" if "Windows" in user_agent else "Mac OS"))
+        os_version = str(env.get("osVersion") or ("10" if os_name == "Windows" else "10.15.7"))
+        return {
+            "device_platform": "webapp",
+            "aid": "6383",
+            "channel": "channel_pc_web",
+            "update_version_code": "170400",
+            "pc_client_type": "1",
+            "pc_libra_divert": os_name,
+            "support_h265": "1",
+            "support_dash": "1",
+            "cpu_core_num": str(env.get("hardwareConcurrency") or 8),
+            "version_code": "290100",
+            "version_name": "29.1.0",
+            "cookie_enabled": "true" if env.get("cookieEnabled", True) else "false",
+            "screen_width": str(env.get("screenWidth") or 1920),
+            "screen_height": str(env.get("screenHeight") or 1080),
+            "browser_language": str(env.get("language") or "zh-CN"),
+            "browser_platform": platform,
+            "browser_name": "Chrome",
+            "browser_version": browser_version,
+            "browser_online": "true" if env.get("onLine", True) else "false",
+            "engine_name": "Blink",
+            "engine_version": browser_version,
+            "os_name": os_name,
+            "os_version": os_version,
+            "device_memory": str(env.get("deviceMemory") or 8),
+            "platform": "PC",
+            "downlink": "10",
+            "effective_type": "4g",
+            "round_trip_time": "50",
+            "webid": self._webid,
+            "msToken": str(env.get("msToken") or ""),
+        }
+
+    async def _fill_unsigned_params(self, params: Dict, headers: Dict) -> Dict:
+        prepared = dict(params)
+        # 页面脚本会自己补 verifyFp / fp；预先带上会被 Argus 判 Sign Invalid。
+        for stale_key in ("a_bogus", "timestamp", "x-secsdk-web-signature", "verifyFp", "fp"):
+            prepared.pop(stale_key, None)
+        prepared.update(await self._common_params(headers))
+        uifid = self._uifid()
+        if uifid and not prepared.get("uifid"):
+            prepared["uifid"] = uifid
+        return prepared
+
+    async def _wait_douyin_page_ready(self) -> None:
+        """确认当前页是抖音，并等到签名脚本可用。"""
+        last_state: Dict = {}
+        for _ in range(20):
+            try:
+                await self.playwright_page.wait_for_load_state("domcontentloaded")
+            except Exception:
+                pass
+            try:
+                last_state = await self._evaluate_with_retry(_PAGE_READY_JS) or {}
+            except Exception as exc:
+                if not self._is_navigation_error(exc):
+                    raise
+                await asyncio.sleep(0.4)
+                continue
+            host = str(last_state.get("host") or "")
+            if host and host != "www.douyin.com":
+                raise DataFetchError(f"current page is not www.douyin.com, host={host}")
+            if last_state.get("ready") and last_state.get("hasFetch") and last_state.get("hasBdms"):
+                return
+            await asyncio.sleep(0.4)
+        host = str(last_state.get("host") or "")
+        if host != "www.douyin.com":
+            raise DataFetchError(f"current page is not www.douyin.com, host={host or 'unknown'}")
+        if not last_state.get("hasFetch"):
+            raise DataFetchError("douyin page fetch is not ready")
+        utils.logger.warning("[DouYinClient] 未检测到 bdms，继续用当前页发请求")
+
+    async def _ensure_douyin_origin(self) -> None:
+        current = str(getattr(self.playwright_page, "url", "") or "")
+        host = urllib.parse.urlparse(current).hostname or ""
+        if host != "www.douyin.com":
+            await self.playwright_page.goto(self._host, wait_until="domcontentloaded")
+            self._page_env = None
+            self._opened_creator_id = ""
+        await self._wait_douyin_page_ready()
+
+    async def open_creator_homepage(self, sec_user_id: str) -> None:
+        """打开创作者主页，让后续接口在该页现场签名。同一人翻页不重复打开。"""
+        if not sec_user_id or self.playwright_page is None:
+            return
+        target = f"{self._host}/user/{sec_user_id}"
+        current = str(getattr(self.playwright_page, "url", "") or "")
+        already_open = (
+            self._opened_creator_id == sec_user_id
+            and urllib.parse.urlparse(current).hostname == "www.douyin.com"
+        )
+        if not already_open:
+            if f"/user/{sec_user_id}" not in current:
+                utils.logger.info("[DouYinClient] 打开创作者主页 sec_user_id:%s", sec_user_id)
+                await self.playwright_page.goto(target, wait_until="domcontentloaded")
+            self._page_env = None
+            self._opened_creator_id = sec_user_id
+        await self._wait_douyin_page_ready()
+        current = str(getattr(self.playwright_page, "url", "") or "")
+        host = urllib.parse.urlparse(current).hostname or ""
+        if host != "www.douyin.com":
+            raise DataFetchError(f"creator homepage is not www.douyin.com, host={host or 'unknown'}")
+
+    async def _parse_page_fetch_result(self, uri: str, result: Any) -> Dict:
+        if not isinstance(result, dict):
+            utils.logger.error("[DouYinClient] 页面请求返回异常 uri=%s", uri)
+            raise DataFetchError("page fetch returned invalid result")
+        status = result.get("status")
+        text = result.get("text") or ""
+        error = result.get("error")
+        if error:
+            utils.logger.error("[DouYinClient] 页面请求失败 uri=%s", uri)
+            raise DataFetchError(f"page fetch failed, uri={uri}")
+        if text == "blocked":
+            utils.logger.error("[DouYinClient] 页面请求被拦截 uri=%s status=%s", uri, status)
+            raise DataFetchError("account blocked")
+        if not text:
+            utils.logger.error("[DouYinClient] 页面响应为空 uri=%s status=%s", uri, status)
+            raise DataFetchError(f"empty response, status={status}")
+        try:
+            payload = json.loads(text)
+        except Exception as exc:
+            utils.logger.error("[DouYinClient] 页面响应不是 JSON uri=%s status=%s", uri, status)
+            raise DataFetchError(f"{exc}, {text[:500]}")
+        if not isinstance(payload, dict):
+            utils.logger.error("[DouYinClient] 页面响应 JSON 不是对象 uri=%s status=%s", uri, status)
+            raise DataFetchError("page response json is not an object")
+        return payload
+
+    async def _get_via_page(self, uri: str, params: Optional[Dict], headers: Dict) -> Dict:
+        """在当前抖音页里发 GET。每次都重新请求，不复用页面已经加载过的签名 URL。"""
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            await self._ensure_douyin_origin()
+            query = ""
+            if params:
+                query = encode_query(await self._fill_unsigned_params(params, headers))
+            # 相对路径留在当前 www.douyin.com 页，由页面脚本补签名。
+            url = uri if uri.startswith("http") or uri.startswith("/") else f"/{uri}"
+            if query:
+                url = f"{url}?{query}"
+            try:
+                result = await self._evaluate_with_retry(
+                    _PAGE_FETCH_JS,
+                    {"url": url, "uifid": self._uifid()},
+                )
+                return await self._parse_page_fetch_result(uri, result)
+            except DataFetchError as exc:
+                last_error = exc
+                if "empty response" not in str(exc) or attempt == 1:
+                    raise
+                utils.logger.warning("[DouYinClient.get] 页面响应为空，重新请求一次: %s", uri)
+                await asyncio.sleep(1)
+            except Exception as exc:
+                utils.logger.error("[DouYinClient] 页面请求异常 uri=%s", uri)
+                raise DataFetchError(f"page fetch failed, uri={uri}") from exc
+        raise last_error
 
     async def __process_req_params(
         self,
@@ -90,48 +392,34 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
     ):
 
         if not params:
-            return
+            return ""
         headers = headers or self.headers
-        local_storage: Dict = await self.playwright_page.evaluate("() => window.localStorage")  # type: ignore
-        common_params = {
-            "device_platform": "webapp",
-            "aid": "6383",
-            "channel": "channel_pc_web",
-            "version_code": "190600",
-            "version_name": "19.6.0",
-            "update_version_code": "170400",
-            "pc_client_type": "1",
-            "cookie_enabled": "true",
-            "browser_language": "zh-CN",
-            "browser_platform": "MacIntel",
-            "browser_name": "Chrome",
-            "browser_version": "125.0.0.0",
-            "browser_online": "true",
-            "engine_name": "Blink",
-            "os_name": "Mac OS",
-            "os_version": "10.15.7",
-            "cpu_core_num": "8",
-            "device_memory": "8",
-            "engine_version": "109.0",
-            "platform": "PC",
-            "screen_width": "2560",
-            "screen_height": "1440",
-            'effective_type': '4g',
-            "round_trip_time": "50",
-            "webid": get_web_id(),
-            "msToken": local_storage.get("xmst"),
-        }
-        params.update(common_params)
-        query_string = urllib.parse.urlencode(params)
+        for stale_key in ("a_bogus", "timestamp", "x-secsdk-web-signature"):
+            params.pop(stale_key, None)
+
+        params.update(await self._common_params(headers))
+        uifid = self._uifid()
+        verify_fp = self._verify_fp()
+        if uifid and not params.get("uifid"):
+            params["uifid"] = uifid
+        if verify_fp:
+            params.setdefault("verifyFp", verify_fp)
+            params.setdefault("fp", verify_fp)
+
+        query_string = encode_query(params)
 
         # 20240927 a-bogus update (JS version)
         post_data = {}
         if request_method == "POST":
             post_data = params
 
+        # 搜索接口走另一套校验，带上网页签名会被拒绝。
         if "/v1/web/general/search" not in uri:
             a_bogus = await get_a_bogus(uri, query_string, post_data, headers["User-Agent"], self.playwright_page)
             params["a_bogus"] = a_bogus
+            query_string = encode_query(params)
+            query_string = sign_query(query_string, params.get("uifid") or uifid)
+        return query_string
 
     async def request(self, method, url, **kwargs):
         # Check whether the proxy has expired before each request
@@ -139,24 +427,48 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
         async with make_async_client(proxy=self.proxy) as client:
             response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        request_path = self._request_path(url)
+        if response.text == "blocked":
+            utils.logger.error("[DouYinClient.request] status=%s path=%s body=blocked", response.status_code, request_path)
+            raise DataFetchError("account blocked")
+        if not response.text:
+            utils.logger.error(
+                "[DouYinClient.request] 响应为空 status=%s path=%s",
+                response.status_code,
+                request_path,
+            )
+            raise DataFetchError(f"empty response, status={response.status_code}")
         try:
-            if response.text == "" or response.text == "blocked":
-                utils.logger.error(f"request params incrr, response.text: {response.text}")
-                raise Exception("account blocked")
             return response.json()
         except Exception as e:
-            raise DataFetchError(f"{e}, {response.text}")
+            raise DataFetchError(f"{e}, {response.text[:500]}")
 
     async def get(self, uri: str, params: Optional[Dict] = None, headers: Optional[Dict] = None):
-        """
-        GET请求
-        """
-        await self.__process_req_params(uri, params, headers)
+        """有页面时走当前页 fetch，让页面脚本现场签名；没有页面时保留 httpx。"""
         headers = headers or self.headers
-        return await self.request(method="GET", url=f"{self._host}{uri}", params=params, headers=headers)
+        req_params = dict(params) if params else None
+        if self.playwright_page is not None:
+            return await self._get_via_page(uri, req_params, headers)
+
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            query = await self.__process_req_params(uri, req_params, headers) if req_params else ""
+            url = f"{self._host}{uri}"
+            if query:
+                url = f"{url}?{query}"
+            try:
+                # 签名覆盖的是这份 query 原文，交给 httpx 再编码会改字节，校验失败。
+                return await self.request(method="GET", url=url, headers=headers)
+            except DataFetchError as exc:
+                last_error = exc
+                if "empty response" not in str(exc) or attempt == 1:
+                    raise
+                utils.logger.warning("[DouYinClient.get] 响应为空，重新签名后再请求一次: %s", uri)
+                await asyncio.sleep(1)
+        raise last_error
 
     async def post(self, uri: str, data: dict, headers: Optional[Dict] = None):
-        await self.__process_req_params(uri, data, headers)
+        await self.__process_req_params(uri, data, headers, request_method="POST")
         headers = headers or self.headers
         return await self.request(method="POST", url=f"{self._host}{uri}", data=data, headers=headers)
 
@@ -178,6 +490,11 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         )
         self.headers["Cookie"] = cookie_str
         self.cookie_dict = cookie_dict
+        uifid = self._uifid()
+        if uifid:
+            self.headers["uifid"] = uifid
+        self._page_env = None
+        self._opened_creator_id = ""
 
     async def search_info_by_keyword(
         self,
@@ -341,18 +658,28 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             "publish_video_strategy_type": 2,
             "personal_center_strategy": 1,
         }
+        await self.open_creator_homepage(sec_user_id)
         return await self.get(uri, params)
 
     async def get_user_aweme_posts(self, sec_user_id: str, max_cursor: str = "") -> Dict:
         uri = "/aweme/v1/web/aweme/post/"
         params = {
             "sec_user_id": sec_user_id,
-            "count": 18,
-            "max_cursor": max_cursor,
+            "max_cursor": max_cursor or "0",
             "locate_query": "false",
+            "show_live_replay_strategy": 1,
+            "need_time_list": 1,
+            "time_list_query": 0,
+            "whale_cut_token": "",
+            "cut_version": 1,
+            "count": 18,
             "publish_video_strategy_type": 2,
+            "from_user_page": 1,
         }
-        return await self.get(uri, params)
+        headers = copy.copy(self.headers)
+        headers["Referer"] = f"https://www.douyin.com/user/{sec_user_id}"
+        await self.open_creator_homepage(sec_user_id)
+        return await self.get(uri, params, headers=headers)
 
     async def get_all_user_aweme_posts(self, sec_user_id: str, callback: Optional[Callable] = None):
         """按 max_cursor 翻完创作者的作品列表。每页先交给 callback，再请求下一页。
@@ -362,7 +689,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         返回值仍是全部列表项，供翻完后抓评论；它不包含下载结果。
         """
         posts_has_more = 1
-        max_cursor = ""
+        max_cursor = "0"
         result = []
         page_no = 0
         while posts_has_more == 1:
